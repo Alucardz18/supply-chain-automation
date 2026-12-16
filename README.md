@@ -28,16 +28,16 @@ All steps run from a single script, `scripts/automation_pipeline.py`:
 Raw CSV → clean_data() → SQLite DB → run_analysis() → generate_report() → summary_report.txt
 ```
 
-1. **Clean:** drops unused and sensitive columns (customer passwords and emails), fills missing customer fields, and converts order and shipping dates to datetime
-2. **Load:** writes the cleaned data to a SQLite database with SQLAlchemy
-3. **Analyze:** runs 4 SQL queries (late delivery rate by shipping mode, sales and profit by market, top 5 profitable categories, monthly orders and items sold). Orders are counted with `COUNT(DISTINCT "Order Id")`, since each row is one item in an order
-4. **Report:** saves the results to `data/summary_report.txt` with a timestamp
+1. **Clean and validate:** drops unused and sensitive columns (customer passwords and emails), removes duplicate rows, fills missing customer fields, converts order and shipping dates to datetime, and counts anything suspicious (unreadable dates, negative quantities or sales, orders shipped before they were placed, missing values left)
+2. **Load:** writes the cleaned data to a SQLite database with SQLAlchemy, then checks that every row made it in
+3. **Analyze:** reads the 4 SQL queries from `sql/queries.sql` (the single copy of the SQL) and runs them (late delivery rate by shipping mode, sales and profit by market, top 5 profitable categories, monthly orders and items sold). Orders are counted with `COUNT(DISTINCT "Order Id")`, since each row is one item in an order
+4. **Report:** saves the data quality checks and the query results to `data/summary_report.txt` with a timestamp
 
 ## 🚀 How to Run
 1. Clone the repo
 2. Download `DataCoSupplyChainDataset.csv` from the Kaggle link above and place it in the `data/` folder (the raw file is too large for GitHub, so it is excluded)
-3. Install dependencies: `pip install pandas sqlalchemy`
-4. From the project root, run: `python scripts/automation_pipeline.py`
+3. Install dependencies: `pip install -r requirements.txt`
+4. Run: `python scripts/automation_pipeline.py` (works from any folder)
 5. Check `data/summary_report.txt` for results
 
 ## 📈 Key Insights
@@ -61,6 +61,7 @@ Raw CSV → clean_data() → SQLite DB → run_analysis() → generate_report() 
 │   └── Supply Chain Dashboard.pbix  ← Power BI dashboard
 ├── images/                     ← dashboard screenshots
 ├── EXECUTIVE_SUMMARY.md        ← findings & recommendations
+├── requirements.txt          ← Python dependencies
 └── README.md
 ```
 

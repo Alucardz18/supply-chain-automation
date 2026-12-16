@@ -1,157 +1,173 @@
+"""Supply chain automation pipeline: raw CSV -> clean -> SQLite -> SQL analysis -> report.
+
+Run from any folder:
+    python scripts/automation_pipeline.py
+"""
+
+import os
+from datetime import datetime
+
 import pandas as pd
 from sqlalchemy import create_engine
-from datetime import datetime
-import os
 
-# file paths
-RAW_DATA = 'data/DataCoSupplyChainDataset.csv'
-CLEANED_DATA = 'data/cleaned_supply_chain.csv'
-DATABASE = 'data/cleaned_supply_chain.db'
-REPORT = 'data/summary_report.txt'
+# file paths, relative to the project root so the script runs from any folder
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RAW_DATA = os.path.join(PROJECT_ROOT, 'data', 'DataCoSupplyChainDataset.csv')
+CLEANED_DATA = os.path.join(PROJECT_ROOT, 'data', 'cleaned_supply_chain.csv')
+DATABASE = os.path.join(PROJECT_ROOT, 'data', 'cleaned_supply_chain.db')
+QUERIES = os.path.join(PROJECT_ROOT, 'sql', 'queries.sql')
+REPORT = os.path.join(PROJECT_ROOT, 'data', 'summary_report.txt')
 
-# function for cleaning the dataset
+# columns that are not needed, or are sensitive (customer passwords and emails)
+DROP_COLUMNS = ['Product Description', 'Order Zipcode', 'Customer Password', 'Customer Email']
+DATE_COLUMNS = ['order date (DateOrders)', 'shipping date (DateOrders)']
+
+# names for the queries in sql/queries.sql, in the order they appear there
+QUERY_NAMES = [
+    'Delivery Delay Rate by Shipping Mode',
+    'Revenue by Market',
+    'Top 5 Most Profitable Categories',
+    'Monthly Order Trends',
+]
+
+
+# function for cleaning and validating the dataset
 def clean_data(filepath):
     print("Loading data ...")
     df = pd.read_csv(filepath, encoding='latin-1')
-    
-    # drop these columns
-    df = df.drop(columns=['Product Description', 'Order Zipcode', 'Customer Password', 'Customer Email'], errors='ignore')
-    
-    # handle missing values
+    quality = {'Rows loaded': len(df)}
+
+    # drop unused and sensitive columns
+    df = df.drop(columns=DROP_COLUMNS, errors='ignore')
+
+    # remove exact duplicate rows (each row should be one unique order line)
+    duplicates = int(df.duplicated().sum())
+    df = df.drop_duplicates()
+    quality['Duplicate rows removed'] = duplicates
+
+    # handle missing values in the customer fields
+    quality['Missing customer last names filled'] = int(df['Customer Lname'].isna().sum())
+    quality['Missing customer ZIP codes filled'] = int(df['Customer Zipcode'].isna().sum())
     df['Customer Lname'] = df['Customer Lname'].fillna("Unknown")
     df['Customer Zipcode'] = df['Customer Zipcode'].fillna(0)
-    
-    # convert Order Date, Shipping Date to datetime format
-    df['shipping date (DateOrders)'] = pd.to_datetime(df['shipping date (DateOrders)'], errors='coerce')
-    df['order date (DateOrders)'] = pd.to_datetime(df['order date (DateOrders)'], errors='coerce')
-    
+
+    # convert order and shipping dates to datetime, and count any that fail
+    for col in DATE_COLUMNS:
+        df[col] = pd.to_datetime(df[col], errors='coerce')
+        failed = int(df[col].isna().sum())
+        quality[f'Unreadable dates in "{col}"'] = failed
+        if failed:
+            print(f"Warning: {failed} values in '{col}' could not be read as dates")
+
+    # any other missing values left, so nothing goes unnoticed
+    remaining = df.isna().sum()
+    quality['Columns with missing values left'] = (
+        ', '.join(f"{col} ({n})" for col, n in remaining[remaining > 0].items()) or 'none'
+    )
+
+    # sanity checks on the values the analysis depends on
+    quality['Orders'] = int(df['Order Id'].nunique())
+    quality['Rows with negative quantity'] = int((df['Order Item Quantity'] < 0).sum())
+    quality['Rows with negative sales'] = int((df['Sales'] < 0).sum())
+    quality['Rows shipped before ordered'] = int(
+        (df['shipping date (DateOrders)'] < df['order date (DateOrders)']).sum()
+    )
+    quality['Rows after cleaning'] = len(df)
+
     # save the cleaned dataset to a new csv file
     df.to_csv(CLEANED_DATA, index=False)
     print(f"Saved cleaned data to {CLEANED_DATA}!")
-    return df
+    return df, quality
+
 
 # function for loading the cleaned dataset into the database
 def load_to_database(df):
     print("Connecting to database ...")
     engine = create_engine(f'sqlite:///{DATABASE}')
     print("Database connected successfully!")
-    
+
     # load the cleaned dataset into a new table in the database
     df.to_sql('cleaned_supply_chain', con=engine, if_exists='replace', index=False)
-    print("Data loaded into database successfully!")
+
+    # check that every row made it into the database
+    loaded = pd.read_sql_query('SELECT count(*) AS n FROM cleaned_supply_chain', con=engine)['n'][0]
+    if loaded != len(df):
+        raise ValueError(f"Expected {len(df)} rows in the database but found {loaded}")
+    print(f"Data loaded into database successfully! ({loaded:,} rows)")
     return engine
+
+
+# read the analysis queries from sql/queries.sql, so the SQL lives in one place
+def read_queries(filepath):
+    with open(filepath, encoding='utf-8') as f:
+        text = f.read()
+    queries = []
+    for statement in text.split(';'):
+        # drop comment lines and keep only statements with SQL in them
+        lines = [line for line in statement.splitlines() if not line.strip().startswith('--')]
+        sql = '\n'.join(lines).strip()
+        if sql:
+            queries.append(sql)
+    if len(queries) != len(QUERY_NAMES):
+        raise ValueError(f"Expected {len(QUERY_NAMES)} queries in {filepath}, found {len(queries)}")
+    return dict(zip(QUERY_NAMES, queries))
+
 
 # analysis function
 def run_analysis(engine):
     print("Running analysis ...")
-    
-    # late delivery rate by shipping mode (per order)
-    query1 = """
-    SELECT
-        "Shipping Mode",
-        count(DISTINCT "Order Id") AS total_orders,
-        count(DISTINCT CASE WHEN "Late_delivery_risk" = 1 THEN "Order Id" END) AS late_orders,
-        round(count(DISTINCT CASE WHEN "Late_delivery_risk" = 1 THEN "Order Id" END) * 100.0
-              / count(DISTINCT "Order Id"), 2) AS delivery_delay_rate
-    FROM cleaned_supply_chain
-    GROUP BY "Shipping Mode"
-    ORDER BY delivery_delay_rate DESC
-    """
-
-    # sales, profit, orders and order lines by market
-    query2 = """
-    SELECT
-        "Market",
-        round(sum("Sales"), 2) AS total_sales,
-        round(sum("Order Profit Per Order"), 2) AS total_profit,
-        count(DISTINCT "Order Id") AS total_orders,
-        count(*) AS order_lines
-    FROM cleaned_supply_chain
-    GROUP BY "Market"
-    ORDER BY total_sales DESC
-    """
-
-    # top 5 categories by profit
-    query3 = """
-    SELECT
-        "Category Name",
-        round(sum("Order Profit Per Order"), 2) AS total_profit,
-        count(DISTINCT "Order Id") AS total_orders
-    FROM cleaned_supply_chain
-    GROUP BY "Category Name"
-    ORDER BY total_profit DESC
-    LIMIT 5
-    """
-
-    # orders, items sold, sales and profit per month
-    query4 = """
-    SELECT
-        strftime('%Y-%m', "order date (DateOrders)") AS order_month,
-        count(DISTINCT "Order Id") AS total_orders,
-        sum("Order Item Quantity") AS items_sold,
-        round(sum("Sales"), 2) AS total_sales,
-        round(sum("Order Profit Per Order"), 2) AS total_profit
-    FROM cleaned_supply_chain
-    GROUP BY order_month
-    ORDER BY order_month
-    """
-
     results = {
-        'delivery_delay_rate': pd.read_sql_query(query1, con=engine),
-        'revenue_by_market': pd.read_sql_query(query2, con=engine),
-        'top_5_profitable_categories': pd.read_sql_query(query3, con=engine),
-        'monthly_order_trends': pd.read_sql_query(query4, con=engine)
+        name: pd.read_sql_query(sql, con=engine)
+        for name, sql in read_queries(QUERIES).items()
     }
     print("Analysis completed successfully!")
     return results
 
+
 # function to generate summary report
-def generate_report(results):
+def generate_report(results, quality):
     print("Generating summary report ...")
     # create a timestamp for the report
     timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    
-    # write the results to a text file
+    divider = "\n\n" + "=" * 50 + "\n\n"
+
+    # write the data quality checks and the query results to a text file
     with open(REPORT, 'w') as f:
         f.write(f"SUPPLY CHAIN SUMMARY REPORT\nGenerated on {timestamp}\n")
-        f.write("="*50 + "\n\n")
-        
-        f.write("1. Delivery Delay Rate by Shipping Mode:\n")
-        f.write(results['delivery_delay_rate'].to_string(index=False))
-        f.write("\n\n" + "="*50 + "\n\n")
-        
-        f.write("2. Revenue by Market:\n")
-        f.write(results['revenue_by_market'].to_string(index=False))
-        f.write("\n\n" + "="*50 + "\n\n")
-        
-        f.write("3. Top 5 Most Profitable Categories:\n")
-        f.write(results['top_5_profitable_categories'].to_string(index=False))
-        f.write("\n\n" + "="*50 + "\n\n")
-        
-        f.write("4. Monthly Order Trends:\n")
-        f.write(results['monthly_order_trends'].to_string(index=False))
-    
+        f.write("=" * 50 + "\n\n")
+
+        f.write("Data Quality Checks:\n")
+        for check, value in quality.items():
+            f.write(f"  {check}: {value:,}\n" if isinstance(value, int) else f"  {check}: {value}\n")
+
+        for number, (name, table) in enumerate(results.items(), start=1):
+            f.write(divider)
+            f.write(f"{number}. {name}:\n")
+            f.write(table.to_string(index=False))
+
     print(f"Summary report saved to {REPORT}!")
-    
+
+
 # main function to run the entire pipeline
 def main():
-    print("\n" + "="*60)
+    print("\n" + "=" * 60)
     print("SUPPLY CHAIN ANALYSIS PIPELINE STARTING ...")
-    print("="*60)
-    
+    print("=" * 60)
+
     # check if the file exists before running the pipeline
     if not os.path.exists(RAW_DATA):
         print(f"Error: Raw data file '{RAW_DATA}' not found. Please check the file path and try again.")
         return
 
-    df = clean_data(RAW_DATA) # clean the dataset
-    engine = load_to_database(df) # load the cleaned dataset into the database
-    results = run_analysis(engine) # run the analysis queries
-    generate_report(results) # generate the summary report
-    
-    print("\n" + "="*60)
+    df, quality = clean_data(RAW_DATA)  # clean and validate the dataset
+    engine = load_to_database(df)  # load the cleaned dataset into the database
+    results = run_analysis(engine)  # run the analysis queries from sql/queries.sql
+    generate_report(results, quality)  # generate the summary report
+
+    print("\n" + "=" * 60)
     print("SUPPLY CHAIN ANALYSIS PIPELINE COMPLETED SUCCESSFULLY!")
-    print("="*60)
-    
+    print("=" * 60)
+
+
 if __name__ == "__main__":
     main()
